@@ -1,0 +1,70 @@
+name: Release Windows installer
+
+# fork 专用发布流水线。
+# 上游 build.yml 依赖 secrets.TAURI_SIGNING_PRIVATE_KEY 生成 updater 签名产物，
+# fork 里没有该密钥，故本仓库把上游流水线改名为 build.yml.disabled，
+# 由本文件负责「打 Windows 安装包 + 发 Release」。
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    name: Build & publish Windows installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install npm dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build NSIS installer
+        run: npm run tauri -- build --bundles nsis
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Collect installer
+        id: installer
+        shell: pwsh
+        run: |
+          $file = Get-ChildItem "target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $file) { throw "installer not found under target/release/bundle/nsis" }
+          "path=$($file.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: v${{ steps.ver.outputs.version }} — 适配 WorkBuddy 5.13.1 登录态迁移
+          body: |
+            WorkBuddy 5.13.1 起，客户端把登录态从
+            `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\` 迁到 `~/.workbuddy/auth/`，
+            并留下 `.migrated` 标记；迁移后只读写新位置。本版把切换写入改到新位置
+            （旧位置保留镜像写入），修复“切换成功但客户端账号不变”。
+
+            - 读取：先新位置，缺失才回退旧位置（对齐客户端 `resolveAuthFileForSyncRead`）
+            - 写入：主写新位置 + 旧位置镜像，两处 `.logged-out` 标记都清理
+            - 版本号 0.1.63，避免应用自更新退回上游未修复的 0.1.62
+            - 本构建为 fork 自建，未做 updater 签名（`createUpdaterArtifacts=false`）
+
+            安装包：`workbuddy-switch_${{ steps.ver.outputs.version }}_x64-setup.exe`
+          files: ${{ steps.installer.outputs.path }}
+          draft: false
+          prerelease: false
