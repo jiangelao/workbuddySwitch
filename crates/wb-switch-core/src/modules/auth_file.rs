@@ -35,9 +35,16 @@ pub fn workbuddy_app_path(variant: WbVariant) -> PathBuf {
     return variant.linux_app_path();
 }
 
-/// 读取认证文件 JSON；不存在或解析失败返回 None。
+/// 读取认证文件 JSON；优先 5.13.1+ 的新位置，缺失时回退旧位置。
+///
+/// 与客户端 `resolveAuthFileForSyncRead` 同序：新位置有文件（或迁移标记）就以新的为准，
+/// 否则才看旧位置——这样未升级的机器导入登录态不受影响。
 pub fn read_auth_file(variant: WbVariant) -> Option<Value> {
-    read_auth_file_at(&auth_file_path(variant))
+    let primary = auth_file_path(variant);
+    if let Some(root) = read_auth_file_at(&primary) {
+        return Some(root);
+    }
+    read_auth_file_at(&variant.legacy_auth_file_path())
 }
 
 /// 读取指定路径的认证文件（单测注入临时登录态文件用）。
@@ -171,9 +178,22 @@ pub fn build_auth_obj(acc: &Value) -> Value {
     Value::Object(obj)
 }
 
-/// 把账号写入官方认证文件（原子写 + 写后校验）。对照 server.py `write_account_to_auth_file`。
+/// 把账号写入官方认证文件（原子写 + 写后校验）。
+///
+/// 主写入 5.13.1+ 的新位置；旧位置已存在时镜像一份，供 5.13.1 之前的客户端和
+/// 尚未迁移的机器使用。镜像失败不影响切换结果——客户端只读新位置。
 pub fn write_account_to_auth_file(acc: &Value, variant: WbVariant) -> Result<(), String> {
-    write_account_to_auth_file_at(acc, &auth_file_path(variant))
+    write_account_to_auth_file_at(acc, &auth_file_path(variant))?;
+    let legacy = variant.legacy_auth_file_path();
+    if legacy.exists() {
+        if legacy == auth_file_path(variant) {
+            return Ok(());
+        }
+        if let Err(error) = write_account_to_auth_file_at(acc, &legacy) {
+            eprintln!("[auth] legacy mirror write skipped: {error}");
+        }
+    }
+    Ok(())
 }
 
 fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String> {
@@ -505,18 +525,20 @@ mod tests {
         let p = auth_file_path(WbVariant::Cn);
         let s = p.to_string_lossy();
         assert!(
-            s.contains("CodeBuddyExtension"),
-            "路径应包含 CodeBuddyExtension: {s}"
-        );
-        assert!(
-            s.ends_with("workbuddy-desktop.info"),
-            "文件名应为 workbuddy-desktop.info: {s}"
+            s.ends_with(".workbuddy\\auth\\workbuddy-desktop.info")
+                || s.ends_with(".workbuddy/auth/workbuddy-desktop.info"),
+            "5.13.1+ 登录态应在共享数据根的 auth/ 下: {s}"
         );
 
-        // 国际版：同目录、不同文件
+        // 国际版：不同数据根、不同文件
         let ai = auth_file_path(WbVariant::Ai);
-        assert_eq!(ai.parent(), p.parent());
+        assert!(ai.to_string_lossy().contains(".workbuddy-ai"));
         assert!(ai.to_string_lossy().ends_with("workbuddy-desktop-ai.info"));
+
+        // 旧位置必须与新位置不同，且仍在 CodeBuddyExtension 下
+        let legacy = WbVariant::Cn.legacy_auth_file_path();
+        assert_ne!(legacy, p);
+        assert!(legacy.to_string_lossy().contains("CodeBuddyExtension"));
     }
 
     #[test]
